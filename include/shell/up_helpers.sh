@@ -198,7 +198,8 @@ show_help() {
 服务名:
     php86, php85, php84, php83, php82, php81, php80, php74  - PHP 服务
     nginx, tengine                                    - Web 服务器（二选一）
-    mysql                                            - MySQL 数据库
+    mysql                                            - MySQL 数据库（OPEN_MYSQL_BACKUP=true 时自动附带 mysql_backup）
+    mysql_backup                                     - MySQL 定时备份（可显式启动，不受 OPEN_MYSQL_BACKUP 限制）
     redis, valkey                                     - 缓存服务
     mongo|mongodb, postgres|postgresql                - 其他数据库
     rabbitmq                                         - RabbitMQ 消息队列

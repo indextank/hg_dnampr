@@ -88,6 +88,12 @@ auto_add_mysql_backup() {
 
             # 对于某些操作，需要检查mysql镜像是否存在
             if [[ "$operation" == "up" || "$operation" == "start" || "$operation" == "restart" ]]; then
+                # OPEN_MYSQL_BACKUP：控制随 mysql 自动拉起备份服务；显式传入 mysql_backup 不受影响
+                # 默认 true（兼容旧行为）；.env 可覆盖 env/db_backup.env
+                if [[ "${OPEN_MYSQL_BACKUP:-true}" != "true" ]]; then
+                    info "OPEN_MYSQL_BACKUP=${OPEN_MYSQL_BACKUP:-}，跳过自动添加 mysql_backup（仍可用 ./up.sh mysql_backup 显式启动）"
+                    return 0
+                fi
                 if _cr_has_image "$mysql_backup_image"; then
                     export MYSQL_BACKUP_IMAGE="$mysql_backup_image"
                     services_ref+=("mysql_backup")
@@ -95,6 +101,7 @@ auto_add_mysql_backup() {
                 fi
             else
                 # down/stop/rm 等：仅当备份容器实际存在时才加入，避免 podman-compose 对不存在的容器报错
+                # 不受 OPEN_MYSQL_BACKUP 限制，确保关闭开关后仍能停掉已有备份容器
                 if _cr_has_mysql_backup_container; then
                     export MYSQL_BACKUP_IMAGE="$mysql_backup_image"
                     services_ref+=("mysql_backup")
