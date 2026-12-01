@@ -93,6 +93,27 @@ declare -A FAIL_REASON=()
 declare -a BACKUP_TARGETS=()
 declare -a RESTORE_FILES=()
 
+# ---- 资源节流（nice / ionice / pv -L）----
+# THROTTLE_MODE: auto|on|off；由 DBBR_THROTTLE / --throttle 决定
+THROTTLE_MODE="auto"
+THROTTLE_ENABLED=false
+THROTTLE_NICE=""           # 最终 nice 值（整数）
+THROTTLE_IONICE_CLASS=""   # 1/2/3
+THROTTLE_IONICE_LEVEL=""   # 0-7（class=2）
+THROTTLE_RATE=""           # 如 20M；空且未 off 时由自动推算填充
+THROTTLE_RATE_OFF=false    # 显式关闭管道限速（仍可有 nice/ionice）
+THROTTLE_RATE_ENABLED=false
+THROTTLE_APPLIED=false
+THROTTLE_PROFILE_DESC=""
+CLI_THROTTLE=false
+CLI_NICE=false
+CLI_IONICE_CLASS=false
+CLI_IONICE_LEVEL=false
+CLI_RATE_LIMIT=false
+HAS_IONICE=false
+HAS_RENICE=false
+HAS_PV=false
+
 # ============================================================================
 # 日志（错误一律 stderr）
 # ============================================================================
@@ -255,24 +276,323 @@ ensure_tmp_root_for_action() {
     ensure_tmp_root "${preferred}"
 }
 
-# dump 命令 stdout → gzip 流式写入目标；用 PIPESTATUS 区分 dump/压缩失败
+# ============================================================================
+# 资源节流：按内存 / 负载 / 文件系统自动 nice + ionice + pv 限速
+# ============================================================================
+# 探测路径所在文件系统类型（9p/drvfs 等 WSL 跨盘 IO 更贵）
+path_fstype() {
+    local p="$1"
+    [[ -e "${p}" ]] || p="$(dirname "${p}")"
+    df -T "${p}" 2>/dev/null | awk 'NR==2 {print $2}'
+}
+
+# 1 分钟负载整数部分
+loadavg_int() {
+    awk '{printf "%d", $1}' /proc/loadavg 2>/dev/null || printf '0'
+}
+
+cpu_count() {
+    nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || printf '1'
+}
+
+# 规范化速率字符串；合法则原样输出，否则返回 1
+# 接受：off/none/0、纯数字（按 MiB/s）、或 pv 风格 20M/512K/1G
+normalize_rate_limit() {
+    local r="${1:-}"
+    r="${r#"${r%%[![:space:]]*}"}"
+    r="${r%"${r##*[![:space:]]}"}"
+    [[ -n "${r}" ]] || return 1
+    case "${r,,}" in
+        off|none|no|false|0) printf ''; return 0 ;;
+    esac
+    if [[ "${r}" =~ ^[0-9]+$ ]]; then
+        printf '%sM' "${r}"
+        return 0
+    fi
+    if [[ "${r}" =~ ^[0-9]+[KkMmGg]$ ]]; then
+        printf '%s' "${r}"
+        return 0
+    fi
+    return 1
+}
+
+# 节流参考路径：备份用 OUTPUT_DIR，恢复用备份文件/目录
+throttle_ref_path() {
+    case "${ACTION}" in
+        backup) printf '%s' "${OUTPUT_DIR:-.}" ;;
+        restore)
+            if [[ -n "${RESTORE_FILE}" ]]; then
+                printf '%s' "${RESTORE_FILE}"
+            elif [[ -n "${RESTORE_DIR}" ]]; then
+                printf '%s' "${RESTORE_DIR}"
+            else
+                printf '%s' "${PROJECT_ROOT}"
+            fi
+            ;;
+        *) printf '%s' "${PROJECT_ROOT}" ;;
+    esac
+}
+
+# 从 env/.env 与进程环境装入节流配置（不覆盖 CLI）
+load_throttle_config() {
+    local -a files=()
+    local f v
+    for f in \
+        "${PROJECT_ROOT}/.env.local" \
+        "${PROJECT_ROOT}/.env" \
+        "${PROJECT_ROOT}/env/db_backup.env"
+    do
+        [[ -f "${f}" ]] && files+=("${f}")
+    done
+
+    if [[ "${CLI_THROTTLE}" != true ]]; then
+        v="${DBBR_THROTTLE:-}"
+        [[ -z "${v}" && ${#files[@]} -gt 0 ]] && v="$(env_lookup DBBR_THROTTLE "${files[@]}" || true)"
+        case "${v,,}" in
+            auto|on|off) THROTTLE_MODE="${v,,}" ;;
+            true|1|yes) THROTTLE_MODE="on" ;;
+            false|0|no) THROTTLE_MODE="off" ;;
+            "") THROTTLE_MODE="auto" ;;
+        esac
+    fi
+    if [[ "${CLI_NICE}" != true ]]; then
+        v="${DBBR_NICE:-}"
+        [[ -z "${v}" && ${#files[@]} -gt 0 ]] && v="$(env_lookup DBBR_NICE "${files[@]}" || true)"
+        THROTTLE_NICE="${v}"
+    fi
+    if [[ "${CLI_IONICE_CLASS}" != true ]]; then
+        v="${DBBR_IONICE_CLASS:-}"
+        [[ -z "${v}" && ${#files[@]} -gt 0 ]] && v="$(env_lookup DBBR_IONICE_CLASS "${files[@]}" || true)"
+        THROTTLE_IONICE_CLASS="${v}"
+    fi
+    if [[ "${CLI_IONICE_LEVEL}" != true ]]; then
+        v="${DBBR_IONICE_LEVEL:-}"
+        [[ -z "${v}" && ${#files[@]} -gt 0 ]] && v="$(env_lookup DBBR_IONICE_LEVEL "${files[@]}" || true)"
+        THROTTLE_IONICE_LEVEL="${v}"
+    fi
+    if [[ "${CLI_RATE_LIMIT}" != true ]]; then
+        local normalized=""
+        v="${DBBR_RATE_LIMIT:-}"
+        [[ -z "${v}" && ${#files[@]} -gt 0 ]] && v="$(env_lookup DBBR_RATE_LIMIT "${files[@]}" || true)"
+        if [[ -n "${v}" ]]; then
+            if [[ "${v,,}" == "auto" ]]; then
+                THROTTLE_RATE=""
+                THROTTLE_RATE_OFF=false
+            elif normalized="$(normalize_rate_limit "${v}" 2>/dev/null)"; then
+                if [[ -z "${normalized}" ]]; then
+                    THROTTLE_RATE=""
+                    THROTTLE_RATE_OFF=true
+                else
+                    THROTTLE_RATE="${normalized}"
+                    THROTTLE_RATE_OFF=false
+                fi
+            else
+                warn "忽略无效 DBBR_RATE_LIMIT=${v}（例: 20M / 512K / off）"
+            fi
+        fi
+    fi
+}
+
+# 按系统状态推算默认 nice / ionice / 速率
+# 压力大 → 更让出 CPU/IO、更低吞吐，避免打满导致卡顿
+compute_auto_throttle() {
+    local mem_mb cpus load_i fstype base_m stressed=false
+    local ref
+    ref="$(throttle_ref_path)"
+    mem_mb="$(mem_available_mb)"
+    cpus="$(cpu_count)"
+    load_i="$(loadavg_int)"
+    fstype="$(path_fstype "${ref}")"
+    [[ "${cpus}" =~ ^[1-9][0-9]*$ ]] || cpus=1
+    [[ "${mem_mb}" =~ ^[0-9]+$ ]] || mem_mb=0
+    [[ "${load_i}" =~ ^[0-9]+$ ]] || load_i=0
+
+    # 基准吞吐：WSL 9p/跨盘最保守，本机 ext4 可稍高
+    case "${fstype}" in
+        9p|drvfs|fuse|fuseblk|virtiofs) base_m=12 ;;
+        nfs|cifs|smb) base_m=15 ;;
+        ext4|xfs|btrfs|zfs) base_m=35 ;;
+        tmpfs|ramfs) base_m=40 ;;
+        *) base_m=20 ;;
+    esac
+    # 恢复比备份更吃数据库写，再降一档
+    if [[ "${ACTION}" == "restore" ]]; then
+        base_m=$(( base_m * 3 / 4 ))
+    fi
+    if [[ "${mem_mb}" -gt 0 && "${mem_mb}" -lt 1024 ]]; then
+        base_m=$(( base_m / 3 ))
+        stressed=true
+    elif [[ "${mem_mb}" -gt 0 && "${mem_mb}" -lt 2048 ]]; then
+        base_m=$(( base_m / 2 ))
+        stressed=true
+    fi
+    if [[ "${load_i}" -ge "${cpus}" ]]; then
+        base_m=$(( base_m * 2 / 3 ))
+        stressed=true
+    fi
+    [[ "${base_m}" -lt 5 ]] && base_m=5
+    [[ "${base_m}" -gt 80 ]] && base_m=80
+
+    if [[ "${THROTTLE_RATE_OFF}" == true ]]; then
+        THROTTLE_RATE=""
+    elif [[ -z "${THROTTLE_RATE}" ]]; then
+        THROTTLE_RATE="${base_m}M"
+    fi
+    if [[ -z "${THROTTLE_NICE}" ]]; then
+        if [[ "${stressed}" == true ]]; then
+            THROTTLE_NICE="15"
+        else
+            THROTTLE_NICE="10"
+        fi
+    fi
+    if [[ -z "${THROTTLE_IONICE_CLASS}" ]]; then
+        if [[ "${stressed}" == true ]]; then
+            THROTTLE_IONICE_CLASS="3" # idle
+            THROTTLE_IONICE_LEVEL=""
+        else
+            THROTTLE_IONICE_CLASS="2" # best-effort
+            [[ -z "${THROTTLE_IONICE_LEVEL}" ]] && THROTTLE_IONICE_LEVEL="7"
+        fi
+    elif [[ "${THROTTLE_IONICE_CLASS}" == "2" && -z "${THROTTLE_IONICE_LEVEL}" ]]; then
+        THROTTLE_IONICE_LEVEL="7"
+    fi
+
+    THROTTLE_PROFILE_DESC="fstype=${fstype:-?} mem_avail=${mem_mb}MB load1=${load_i} cpus=${cpus} stressed=${stressed}"
+}
+
+# 汇总开关与工具可用性；生成最终节流参数
+configure_io_throttle() {
+    HAS_IONICE=false
+    HAS_RENICE=false
+    HAS_PV=false
+    command -v ionice >/dev/null 2>&1 && HAS_IONICE=true
+    command -v renice >/dev/null 2>&1 && HAS_RENICE=true
+    command -v pv >/dev/null 2>&1 && HAS_PV=true
+
+    load_throttle_config
+
+    if [[ "${THROTTLE_MODE}" == "off" ]]; then
+        THROTTLE_ENABLED=false
+        THROTTLE_RATE_ENABLED=false
+        THROTTLE_PROFILE_DESC="disabled"
+        info "资源节流: 已关闭（--throttle off / DBBR_THROTTLE=off）"
+        return 0
+    fi
+
+    THROTTLE_ENABLED=true
+    # on/auto 均允许用系统状态补齐空缺参数
+    compute_auto_throttle
+
+    # 校验 nice / ionice
+    if [[ -n "${THROTTLE_NICE}" && ! "${THROTTLE_NICE}" =~ ^[0-9]+$ ]]; then
+        warn "无效 nice=${THROTTLE_NICE}，回退 10"
+        THROTTLE_NICE="10"
+    fi
+    if [[ -n "${THROTTLE_IONICE_CLASS}" && ! "${THROTTLE_IONICE_CLASS}" =~ ^[1-3]$ ]]; then
+        warn "无效 ionice class=${THROTTLE_IONICE_CLASS}，回退 2"
+        THROTTLE_IONICE_CLASS="2"
+        THROTTLE_IONICE_LEVEL="${THROTTLE_IONICE_LEVEL:-7}"
+    fi
+    if [[ "${THROTTLE_IONICE_CLASS}" == "2" ]]; then
+        if [[ -n "${THROTTLE_IONICE_LEVEL}" && ! "${THROTTLE_IONICE_LEVEL}" =~ ^[0-7]$ ]]; then
+            warn "无效 ionice level=${THROTTLE_IONICE_LEVEL}，回退 7"
+            THROTTLE_IONICE_LEVEL="7"
+        fi
+    fi
+
+    THROTTLE_RATE_ENABLED=false
+    if [[ -n "${THROTTLE_RATE}" ]]; then
+        if [[ "${HAS_PV}" == true ]]; then
+            THROTTLE_RATE_ENABLED=true
+        else
+            warn "已配置限速 ${THROTTLE_RATE}，但未安装 pv，跳过管道限速（仍应用 nice/ionice）"
+        fi
+    fi
+
+    local ionice_desc="n/a" nice_desc="n/a" rate_desc="off"
+    if [[ "${HAS_RENICE}" == true && -n "${THROTTLE_NICE}" ]]; then
+        nice_desc="${THROTTLE_NICE}"
+    elif [[ -n "${THROTTLE_NICE}" ]]; then
+        nice_desc="${THROTTLE_NICE}(无renice)"
+    fi
+    if [[ "${HAS_IONICE}" == true && -n "${THROTTLE_IONICE_CLASS}" ]]; then
+        if [[ "${THROTTLE_IONICE_CLASS}" == "2" ]]; then
+            ionice_desc="best-effort/${THROTTLE_IONICE_LEVEL:-7}"
+        elif [[ "${THROTTLE_IONICE_CLASS}" == "3" ]]; then
+            ionice_desc="idle"
+        else
+            ionice_desc="class${THROTTLE_IONICE_CLASS}"
+        fi
+    elif [[ -n "${THROTTLE_IONICE_CLASS}" ]]; then
+        ionice_desc="class${THROTTLE_IONICE_CLASS}(无ionice)"
+    fi
+    if [[ "${THROTTLE_RATE_ENABLED}" == true ]]; then
+        rate_desc="${THROTTLE_RATE}"
+    elif [[ -n "${THROTTLE_RATE}" ]]; then
+        rate_desc="${THROTTLE_RATE}(无pv)"
+    fi
+
+    info "资源节流: mode=${THROTTLE_MODE} nice=${nice_desc} ionice=${ionice_desc} rate=${rate_desc}"
+    info "  依据: ${THROTTLE_PROFILE_DESC}"
+}
+
+# 对本 shell 应用 nice/ionice，子进程（含管道两端）继承优先级
+apply_process_throttle() {
+    [[ "${THROTTLE_ENABLED}" == true ]] || return 0
+    [[ "${THROTTLE_APPLIED}" == true ]] && return 0
+    local ok=true
+
+    if [[ "${HAS_RENICE}" == true && -n "${THROTTLE_NICE}" ]]; then
+        if ! renice -n "${THROTTLE_NICE}" -p $$ >/dev/null 2>&1; then
+            warn "renice -n ${THROTTLE_NICE} 失败（权限不足时可忽略）"
+            ok=false
+        fi
+    fi
+    if [[ "${HAS_IONICE}" == true && -n "${THROTTLE_IONICE_CLASS}" ]]; then
+        local -a ion_args=(-c "${THROTTLE_IONICE_CLASS}" -p $$)
+        if [[ "${THROTTLE_IONICE_CLASS}" == "2" && -n "${THROTTLE_IONICE_LEVEL}" ]]; then
+            ion_args=(-c "${THROTTLE_IONICE_CLASS}" -n "${THROTTLE_IONICE_LEVEL}" -p $$)
+        fi
+        if ! ionice "${ion_args[@]}" >/dev/null 2>&1; then
+            warn "ionice 设置失败（部分环境/容器内无权限时可忽略）"
+            ok=false
+        fi
+    fi
+    THROTTLE_APPLIED=true
+    [[ "${ok}" == true ]] || true
+}
+
+# dump 命令 stdout → [pv 限速] → gzip 流式写入；用 PIPESTATUS 区分失败阶段
 # 参数：$1 输出 .sql.gz 路径；其余为 dump 命令（可为函数名）
 # 返回：0 成功；非 0 失败
 stream_sql_dump_to_gz() {
     local out_gz="$1"
     shift
     local -a ps=()
-    local had_e=0 dump_rc gzip_rc avail
+    local had_e=0 dump_rc gzip_rc pv_rc=0 avail
+
+    apply_process_throttle
 
     case "$-" in *e*) had_e=1 ;; esac
     set +e
-    "$@" | gzip -c >"${out_gz}"
-    ps=("${PIPESTATUS[@]}")
+    if [[ "${THROTTLE_RATE_ENABLED}" == true ]]; then
+        "$@" | pv -q -L "${THROTTLE_RATE}" | gzip -c >"${out_gz}"
+        ps=("${PIPESTATUS[@]}")
+        dump_rc="${ps[0]:-1}"
+        pv_rc="${ps[1]:-1}"
+        gzip_rc="${ps[2]:-1}"
+    else
+        "$@" | gzip -c >"${out_gz}"
+        ps=("${PIPESTATUS[@]}")
+        dump_rc="${ps[0]:-1}"
+        gzip_rc="${ps[1]:-1}"
+    fi
     [[ "${had_e}" -eq 1 ]] && set -e
 
-    dump_rc="${ps[0]:-1}"
-    gzip_rc="${ps[1]:-1}"
-
+    if [[ "${pv_rc}" -ne 0 ]]; then
+        error "管道限速(pv -L ${THROTTLE_RATE})失败（退出码 ${pv_rc}）"
+        return 1
+    fi
     if [[ "${gzip_rc}" -ne 0 ]]; then
         avail="$(fs_avail_kb "$(dirname "${out_gz}")")"
         error "gzip 压缩写入失败（退出码 ${gzip_rc}）；目标可用 ${avail:-?} KB。常见原因：磁盘空间不足或权限不足"
@@ -618,6 +938,16 @@ PostgreSQL 明文 dump 兼容（仅 --engine pgsql）：
   --pg-resume-from-line <N>     从 dump 第 N 行续跑（用于中断后接着灌，
                                 已提交事务不回滚；失败时会提示建议行号）
 
+资源节流（防打满 CPU/磁盘导致卡顿；默认 auto）：
+  --throttle auto|on|off        自动推算 / 强制启用 / 关闭
+                                （也可用环境 DBBR_THROTTLE；默认 auto）
+  --rate-limit <RATE|off>       管道吞吐上限，如 20M、512K；off=不限速
+                                （DBBR_RATE_LIMIT；空=按内存/负载/文件系统自动）
+  --nice <0-19>                 CPU 谦让值（DBBR_NICE；空=自动 10/15）
+  --ionice-class <1|2|3>        IO 等级 realtime/best-effort/idle
+  --ionice-level <0-7>          仅 class=2 时有效（越大越让出 IO）
+  说明：对本进程 renice/ionice，并在 dump|gzip / 导入管道插入 pv -L
+
 环境：
   --via-docker                  强制经 docker exec 使用容器内客户端
   --no-wsl-reexec               Windows 下禁止自动转入 WSL
@@ -741,6 +1071,64 @@ parse_args() {
             --no-wsl-reexec)
                 NO_WSL_REEXEC=true
                 shift
+                ;;
+            --throttle)
+                [[ $# -ge 2 ]] || die "${EC_USAGE}" "--throttle 需要参数 auto|on|off"
+                case "$2" in
+                    auto|on|off)
+                        THROTTLE_MODE="$2"
+                        CLI_THROTTLE=true
+                        ;;
+                    *)
+                        die "${EC_USAGE}" "--throttle 仅支持 auto|on|off（收到: $2）"
+                        ;;
+                esac
+                shift 2
+                ;;
+            --no-throttle)
+                THROTTLE_MODE="off"
+                CLI_THROTTLE=true
+                shift
+                ;;
+            --rate-limit)
+                [[ $# -ge 2 ]] || die "${EC_USAGE}" "--rate-limit 需要参数（如 20M / off）"
+                if [[ "${2,,}" == "auto" ]]; then
+                    THROTTLE_RATE=""
+                    THROTTLE_RATE_OFF=false
+                elif _rate_norm="$(normalize_rate_limit "$2")"; then
+                    if [[ -z "${_rate_norm}" ]]; then
+                        THROTTLE_RATE=""
+                        THROTTLE_RATE_OFF=true
+                    else
+                        THROTTLE_RATE="${_rate_norm}"
+                        THROTTLE_RATE_OFF=false
+                    fi
+                else
+                    die "${EC_USAGE}" "无效 --rate-limit: $2（例: 20M、512K、off）"
+                fi
+                CLI_RATE_LIMIT=true
+                shift 2
+                ;;
+            --nice)
+                [[ $# -ge 2 ]] || die "${EC_USAGE}" "--nice 需要 0-19 整数"
+                [[ "$2" =~ ^[0-9]+$ && "$2" -le 19 ]] || die "${EC_USAGE}" "无效 --nice: $2"
+                THROTTLE_NICE="$2"
+                CLI_NICE=true
+                shift 2
+                ;;
+            --ionice-class)
+                [[ $# -ge 2 ]] || die "${EC_USAGE}" "--ionice-class 需要 1|2|3"
+                [[ "$2" =~ ^[1-3]$ ]] || die "${EC_USAGE}" "无效 --ionice-class: $2"
+                THROTTLE_IONICE_CLASS="$2"
+                CLI_IONICE_CLASS=true
+                shift 2
+                ;;
+            --ionice-level)
+                [[ $# -ge 2 ]] || die "${EC_USAGE}" "--ionice-level 需要 0-7"
+                [[ "$2" =~ ^[0-7]$ ]] || die "${EC_USAGE}" "无效 --ionice-level: $2"
+                THROTTLE_IONICE_LEVEL="$2"
+                CLI_IONICE_LEVEL=true
+                shift 2
                 ;;
             --mysql-charset)
                 [[ $# -ge 2 ]] || die "${EC_USAGE}" "--mysql-charset 需要参数"
@@ -1329,7 +1717,9 @@ backup_one_pgsql() {
 do_backup() {
     local db rc=0
 
+    configure_io_throttle
     if [[ "${DRY_RUN}" != true ]]; then
+        apply_process_throttle
         mkdir -p "${OUTPUT_DIR}"
         if path_is_tmpfs "${OUTPUT_DIR}"; then
             warn "输出目录位于 tmpfs（${OUTPUT_DIR}），大库备份仍可能写满；建议改到 /mnt/e 等大磁盘"
@@ -1338,6 +1728,9 @@ do_backup() {
     else
         info "[DRY-RUN] 将创建输出目录: ${OUTPUT_DIR}"
         info "[DRY-RUN] 备份默认流式 gzip 打包为 .tar.gz（data.sql.gz + metadata.env）"
+        if [[ "${THROTTLE_ENABLED}" == true ]]; then
+            info "[DRY-RUN] 将应用资源节流（实际 renice/ionice/pv 在非 dry-run 时生效）"
+        fi
     fi
 
     if ! resolve_backup_targets; then
@@ -1870,10 +2263,11 @@ describe_stream_failure() {
 # 执行导入管道
 # 参数：$1 engine(mysql|pgsql)；$2 库名；$3 SQL 文件；$4 PG 进度文件（仅 pgsql）
 # 返回：0 成功；非 0 失败。失败时 IMPORT_FAIL_STAGE / IMPORT_FAIL_REASON 说明原因
+# 限速：在打入数据库前插入 pv -L，背压解压与上游，避免打满磁盘/数据库写
 run_import_pipeline() {
     local engine="$1" db="$2" sql_file="$3" progfile="${4:-}"
     local -a ps=()
-    local had_e=0
+    local had_e=0 pv_rc=0
 
     IMPORT_STREAM_RC=0
     IMPORT_FILTER_RC=0
@@ -1881,30 +2275,49 @@ run_import_pipeline() {
     IMPORT_FAIL_STAGE=""
     IMPORT_FAIL_REASON=""
 
+    apply_process_throttle
+
     # 管道在 set -e + pipefail 下失败会直接终止脚本，需临时关闭以取 PIPESTATUS
     case "$-" in *e*) had_e=1 ;; esac
     set +e
     if [[ "${engine}" == "pgsql" ]]; then
-        sql_stream "${sql_file}" \
-            | pg_stream_filtered "${db}" "${progfile}" \
-            | psql_cli -d "${db}" >/dev/null
-        ps=("${PIPESTATUS[@]}")
+        if [[ "${THROTTLE_RATE_ENABLED}" == true ]]; then
+            sql_stream "${sql_file}" \
+                | pg_stream_filtered "${db}" "${progfile}" \
+                | pv -q -L "${THROTTLE_RATE}" \
+                | psql_cli -d "${db}" >/dev/null
+            ps=("${PIPESTATUS[@]}")
+            IMPORT_STREAM_RC="${ps[0]:-0}"
+            IMPORT_FILTER_RC="${ps[1]:-0}"
+            pv_rc="${ps[2]:-0}"
+            IMPORT_IMPORT_RC="${ps[3]:-0}"
+        else
+            sql_stream "${sql_file}" \
+                | pg_stream_filtered "${db}" "${progfile}" \
+                | psql_cli -d "${db}" >/dev/null
+            ps=("${PIPESTATUS[@]}")
+            IMPORT_STREAM_RC="${ps[0]:-0}"
+            IMPORT_FILTER_RC="${ps[1]:-0}"
+            IMPORT_IMPORT_RC="${ps[2]:-0}"
+        fi
     else
-        sql_stream "${sql_file}" | mysql_cli --database="${db}"
-        ps=("${PIPESTATUS[@]}")
+        if [[ "${THROTTLE_RATE_ENABLED}" == true ]]; then
+            sql_stream "${sql_file}" | pv -q -L "${THROTTLE_RATE}" | mysql_cli --database="${db}"
+            ps=("${PIPESTATUS[@]}")
+            IMPORT_STREAM_RC="${ps[0]:-0}"
+            pv_rc="${ps[1]:-0}"
+            IMPORT_IMPORT_RC="${ps[2]:-0}"
+        else
+            sql_stream "${sql_file}" | mysql_cli --database="${db}"
+            ps=("${PIPESTATUS[@]}")
+            IMPORT_STREAM_RC="${ps[0]:-0}"
+            IMPORT_IMPORT_RC="${ps[1]:-0}"
+        fi
     fi
     [[ "${had_e}" -eq 1 ]] && set -e
 
-    IMPORT_STREAM_RC="${ps[0]:-0}"
-    if [[ "${engine}" == "pgsql" ]]; then
-        IMPORT_FILTER_RC="${ps[1]:-0}"
-        IMPORT_IMPORT_RC="${ps[2]:-0}"
-    else
-        IMPORT_IMPORT_RC="${ps[1]:-0}"
-    fi
-
     # 全部成功
-    if [[ "${IMPORT_STREAM_RC}" -eq 0 && "${IMPORT_FILTER_RC}" -eq 0 && "${IMPORT_IMPORT_RC}" -eq 0 ]]; then
+    if [[ "${IMPORT_STREAM_RC}" -eq 0 && "${IMPORT_FILTER_RC}" -eq 0 && "${pv_rc}" -eq 0 && "${IMPORT_IMPORT_RC}" -eq 0 ]]; then
         return 0
     fi
 
@@ -1918,6 +2331,11 @@ run_import_pipeline() {
         IMPORT_FAIL_STAGE="filter"
         IMPORT_FAIL_REASON="SQL 过滤/预处理阶段失败（退出码 ${IMPORT_FILTER_RC}）"
         return "${IMPORT_FILTER_RC}"
+    fi
+    if [[ "${pv_rc}" -ne 0 ]]; then
+        IMPORT_FAIL_STAGE="throttle"
+        IMPORT_FAIL_REASON="管道限速(pv -L ${THROTTLE_RATE})失败（退出码 ${pv_rc}）"
+        return "${pv_rc}"
     fi
     IMPORT_FAIL_STAGE="import"
     IMPORT_FAIL_REASON="数据库执行 SQL 失败（导入端退出码 ${IMPORT_IMPORT_RC}）"
@@ -1948,6 +2366,11 @@ report_import_failure() {
             error "失败阶段: SQL 过滤/预处理"
             error "原因: ${IMPORT_FAIL_REASON}"
             error "处置: 可先用 --pg-keep-extension-objects / --pg-no-fix-broken-check 关闭过滤定位问题"
+            ;;
+        throttle)
+            error "失败阶段: 管道限速"
+            error "原因: ${IMPORT_FAIL_REASON}"
+            error "处置: 检查 pv 是否可用，或用 --rate-limit off / --throttle off 关闭限速后重试"
             ;;
         import)
             error "失败阶段: 数据库执行 SQL"
@@ -2190,6 +2613,13 @@ restore_one_file() {
 do_restore() {
     local f rc=0
 
+    configure_io_throttle
+    if [[ "${DRY_RUN}" != true ]]; then
+        apply_process_throttle
+    elif [[ "${THROTTLE_ENABLED}" == true ]]; then
+        info "[DRY-RUN] 将应用资源节流（实际 renice/ionice/pv 在非 dry-run 时生效）"
+    fi
+
     if ! collect_restore_files; then
         fail_with_reason "restore:resolve_files" "未能收集到可恢复的备份文件（见上方错误与后缀提示）"
         return "${EC_EXEC}"
@@ -2249,6 +2679,24 @@ reset_operation_state() {
     BACKUP_TARGETS=()
     VIA_DOCKER=false
     CLIENT_VERSION=""
+    # 菜单下一轮重新探测节流（CLI 显式项在进程内保持）
+    THROTTLE_APPLIED=false
+    THROTTLE_ENABLED=false
+    THROTTLE_RATE_ENABLED=false
+    THROTTLE_PROFILE_DESC=""
+    if [[ "${CLI_RATE_LIMIT}" != true ]]; then
+        THROTTLE_RATE=""
+        THROTTLE_RATE_OFF=false
+    fi
+    if [[ "${CLI_NICE}" != true ]]; then
+        THROTTLE_NICE=""
+    fi
+    if [[ "${CLI_IONICE_CLASS}" != true ]]; then
+        THROTTLE_IONICE_CLASS=""
+    fi
+    if [[ "${CLI_IONICE_LEVEL}" != true ]]; then
+        THROTTLE_IONICE_LEVEL=""
+    fi
 }
 
 prompt_line() {
