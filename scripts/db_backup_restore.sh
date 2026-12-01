@@ -166,6 +166,130 @@ cleanup() {
 trap cleanup EXIT
 
 # ============================================================================
+# 临时目录：避开 WSL 默认 /tmp(tmpfs，常见仅 ~4GB)
+# 根因：mysqldump 经 docker exec 写 stdout → 宿主重定向到 /tmp 明文 SQL，
+#       大库会触发 "write /dev/stdout: no space left on device"。
+# ============================================================================
+# 路径可用空间（KB）；失败返回 0
+fs_avail_kb() {
+    local p="$1"
+    df -Pk "${p}" 2>/dev/null | awk 'NR==2 {print $4}'
+}
+
+# 是否为内存文件系统（tmpfs/ramfs）
+path_is_tmpfs() {
+    local p="$1" fstype
+    fstype="$(df -T "${p}" 2>/dev/null | awk 'NR==2 {print $2}')"
+    [[ "${fstype}" == "tmpfs" || "${fstype}" == "ramfs" ]]
+}
+
+# 为大体积 dump/解包选择落盘根目录（优先非 tmpfs、空间充足）
+# 参数：$1 首选目录（可空）
+pick_large_tmp_base() {
+    local preferred="${1:-}"
+    local cand avail
+    local -a cands=()
+    [[ -n "${preferred}" ]] && cands+=("${preferred}")
+    [[ -n "${TMPDIR:-}" ]] && cands+=("${TMPDIR}")
+    cands+=("${OUTPUT_DIR:-.}" "${PROJECT_ROOT}/.dbbr-tmp" "/var/tmp" "/tmp")
+    for cand in "${cands[@]}"; do
+        [[ -n "${cand}" ]] || continue
+        mkdir -p "${cand}" 2>/dev/null || continue
+        avail="$(fs_avail_kb "${cand}")"
+        [[ "${avail}" =~ ^[0-9]+$ ]] || continue
+        # 跳过 tmpfs：即使标称数 GB，大库明文/解包仍易写爆
+        if path_is_tmpfs "${cand}"; then
+            continue
+        fi
+        # 至少 256 MiB 可用
+        if [[ "${avail}" -ge 262144 ]]; then
+            printf '%s' "${cand}"
+            return 0
+        fi
+    done
+    mkdir -p "${OUTPUT_DIR:-.}" 2>/dev/null || true
+    printf '%s' "${OUTPUT_DIR:-${TMPDIR:-/tmp}}"
+}
+
+# 确保 TMP_ROOT 落在大磁盘；已存在且非 tmpfs 则复用
+# 参数：$1 首选目录（可空）
+ensure_tmp_root() {
+    local preferred="${1:-}"
+    local base avail
+    if [[ -n "${TMP_ROOT:-}" && -d "${TMP_ROOT}" ]]; then
+        if path_is_tmpfs "${TMP_ROOT}"; then
+            warn "临时目录位于 tmpfs（${TMP_ROOT}），大库易写满；改用更大磁盘"
+            rm -rf "${TMP_ROOT}"
+            TMP_ROOT=""
+        else
+            return 0
+        fi
+    fi
+    base="$(pick_large_tmp_base "${preferred}")"
+    TMP_ROOT="$(mktemp -d "${base%/}/db_backup_restore.XXXXXX")"
+    avail="$(fs_avail_kb "${TMP_ROOT}")"
+    info "临时工作目录: ${TMP_ROOT}（可用 ${avail:-?} KB）"
+}
+
+# 按当前 ACTION 选择临时根（备份跟输出目录，恢复跟备份文件所在盘）
+ensure_tmp_root_for_action() {
+    local preferred=""
+    case "${ACTION}" in
+        backup)
+            mkdir -p "${OUTPUT_DIR}"
+            preferred="${OUTPUT_DIR}"
+            ;;
+        restore)
+            if [[ -n "${RESTORE_FILE}" && -e "${RESTORE_FILE}" ]]; then
+                preferred="$(cd "$(dirname "${RESTORE_FILE}")" && pwd)"
+            elif [[ -n "${RESTORE_DIR}" && -d "${RESTORE_DIR}" ]]; then
+                preferred="$(cd "${RESTORE_DIR}" && pwd)"
+            else
+                preferred="${PROJECT_ROOT}/.dbbr-tmp"
+            fi
+            ;;
+        *)
+            preferred="${PROJECT_ROOT}/.dbbr-tmp"
+            ;;
+    esac
+    ensure_tmp_root "${preferred}"
+}
+
+# dump 命令 stdout → gzip 流式写入目标；用 PIPESTATUS 区分 dump/压缩失败
+# 参数：$1 输出 .sql.gz 路径；其余为 dump 命令（可为函数名）
+# 返回：0 成功；非 0 失败
+stream_sql_dump_to_gz() {
+    local out_gz="$1"
+    shift
+    local -a ps=()
+    local had_e=0 dump_rc gzip_rc avail
+
+    case "$-" in *e*) had_e=1 ;; esac
+    set +e
+    "$@" | gzip -c >"${out_gz}"
+    ps=("${PIPESTATUS[@]}")
+    [[ "${had_e}" -eq 1 ]] && set -e
+
+    dump_rc="${ps[0]:-1}"
+    gzip_rc="${ps[1]:-1}"
+
+    if [[ "${gzip_rc}" -ne 0 ]]; then
+        avail="$(fs_avail_kb "$(dirname "${out_gz}")")"
+        error "gzip 压缩写入失败（退出码 ${gzip_rc}）；目标可用 ${avail:-?} KB。常见原因：磁盘空间不足或权限不足"
+        return 1
+    fi
+    if [[ "${dump_rc}" -ne 0 ]]; then
+        error "数据库 dump 失败（退出码 ${dump_rc}）。若出现 'no space left on device'，多为临时目录/输出盘写满（勿用 WSL /tmp tmpfs 落明文 SQL）"
+        return 1
+    fi
+    if [[ ! -s "${out_gz}" ]]; then
+        error "备份产物为空: ${out_gz}"
+        return 1
+    fi
+    return 0
+}
+
+# ============================================================================
 # 项目 .env 读取（仅白名单键；不 source 整文件，避免副作用）
 # ============================================================================
 # 去除首尾空白与成对引号
@@ -471,11 +595,16 @@ show_help() {
   --db <name>                   备份指定库（可重复）
   --include-system              不过滤系统库
   --output-dir <dir>            产物目录，默认当前目录
+                                默认流式 gzip 后打包为
+                                {engine}_{db}_{YYYYmmdd_HHMMSS}.tar.gz
+                                （内含 data.sql.gz + metadata.env；
+                                临时文件落在输出盘，避开 WSL /tmp tmpfs）
 
 恢复：
   --file <path>                 单个 .sql / .sql.gz(.bz2/.xz/.zst) / .tar.gz
+                                （归档内可为 data.sql 或 data.sql.gz）
   --dir <path>                  递归收集目录内全部上述格式
-                                （压缩 SQL 流式解压，不落地临时文件）
+                                （压缩 SQL 流式解压导入，不落明文临时文件）
   --db <name> / --only <name>   仅恢复指定库
   --yes                         跳过覆盖确认
   --mysql-charset / --mysql-collate   自动建库字符集（默认 utf8mb4）
@@ -1112,13 +1241,13 @@ EOF
 
 backup_one_mysql() {
     local db="$1"
-    local stamp out_base work data_file meta_file archive
+    local stamp out_base work data_gz meta_file archive
     stamp="$(date +"%Y%m%d_%H%M%S")"
     out_base="${ENGINE}_${db}_${stamp}"
     archive="${OUTPUT_DIR}/${out_base}.tar.gz"
 
     if [[ "${DRY_RUN}" == true ]]; then
-        info "[DRY-RUN] 将备份 MySQL 库 ${db} → ${archive}"
+        info "[DRY-RUN] 将备份 MySQL 库 ${db} → ${archive}（mysqldump | gzip → data.sql.gz）"
         run_cmd mysqldump --defaults-extra-file="<cnf>" \
             --single-transaction --routines --triggers --events \
             --default-character-set=utf8mb4 \
@@ -1126,8 +1255,9 @@ backup_one_mysql() {
         return 0
     fi
 
+    ensure_tmp_root_for_action
     work="$(mktemp -d "${TMP_ROOT}/bak.${db}.XXXXXX")"
-    data_file="${work}/data.sql"
+    data_gz="${work}/data.sql.gz"
     meta_file="${work}/metadata.env"
 
     local dump_args=(
@@ -1139,58 +1269,60 @@ backup_one_mysql() {
         --databases "${db}"
     )
 
-    if ! mysqldump_cli "${dump_args[@]}" >"${data_file}"; then
+    # 流式压缩：不落明文 SQL，避免 WSL /tmp(tmpfs) 写爆
+    if ! stream_sql_dump_to_gz "${data_gz}" mysqldump_cli "${dump_args[@]}"; then
         rm -rf "${work}"
         rm -f "${archive}"
         return 1
     fi
 
     write_metadata "${meta_file}" "${db}" "$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')" \
-        "--single-transaction --routines --triggers --events --default-character-set=utf8mb4 --databases"
+        "--single-transaction --routines --triggers --events --default-character-set=utf8mb4 --databases | gzip"
 
-    if ! tar -C "${work}" -czf "${archive}" data.sql metadata.env; then
+    if ! tar -C "${work}" -czf "${archive}" data.sql.gz metadata.env; then
         rm -rf "${work}"
         rm -f "${archive}"
         return 1
     fi
     rm -rf "${work}"
-    info "备份完成: ${archive}"
+    info "备份完成: ${archive}（内含 data.sql.gz + metadata.env）"
     return 0
 }
 
 backup_one_pgsql() {
     local db="$1"
-    local stamp out_base work data_file meta_file archive
+    local stamp out_base work data_gz meta_file archive
     stamp="$(date +"%Y%m%d_%H%M%S")"
     out_base="${ENGINE}_${db}_${stamp}"
     archive="${OUTPUT_DIR}/${out_base}.tar.gz"
 
     if [[ "${DRY_RUN}" == true ]]; then
-        info "[DRY-RUN] 将备份 PostgreSQL 库 ${db} → ${archive}"
+        info "[DRY-RUN] 将备份 PostgreSQL 库 ${db} → ${archive}（pg_dump | gzip → data.sql.gz）"
         run_cmd pg_dump_cli "${db}"
         return 0
     fi
 
+    ensure_tmp_root_for_action
     work="$(mktemp -d "${TMP_ROOT}/bak.${db}.XXXXXX")"
-    data_file="${work}/data.sql"
+    data_gz="${work}/data.sql.gz"
     meta_file="${work}/metadata.env"
 
-    if ! pg_dump_cli "${db}" >"${data_file}"; then
+    if ! stream_sql_dump_to_gz "${data_gz}" pg_dump_cli "${db}"; then
         rm -rf "${work}"
         rm -f "${archive}"
         return 1
     fi
 
     write_metadata "${meta_file}" "${db}" "$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')" \
-        "--format=plain --no-owner --no-acl"
+        "--format=plain --no-owner --no-acl | gzip"
 
-    if ! tar -C "${work}" -czf "${archive}" data.sql metadata.env; then
+    if ! tar -C "${work}" -czf "${archive}" data.sql.gz metadata.env; then
         rm -rf "${work}"
         rm -f "${archive}"
         return 1
     fi
     rm -rf "${work}"
-    info "备份完成: ${archive}"
+    info "备份完成: ${archive}（内含 data.sql.gz + metadata.env）"
     return 0
 }
 
@@ -1199,12 +1331,17 @@ do_backup() {
 
     if [[ "${DRY_RUN}" != true ]]; then
         mkdir -p "${OUTPUT_DIR}"
+        if path_is_tmpfs "${OUTPUT_DIR}"; then
+            warn "输出目录位于 tmpfs（${OUTPUT_DIR}），大库备份仍可能写满；建议改到 /mnt/e 等大磁盘"
+        fi
+        ensure_tmp_root_for_action
     else
         info "[DRY-RUN] 将创建输出目录: ${OUTPUT_DIR}"
+        info "[DRY-RUN] 备份默认流式 gzip 打包为 .tar.gz（data.sql.gz + metadata.env）"
     fi
 
     if ! resolve_backup_targets; then
-        FAIL_ITEMS+=("backup:resolve_targets")
+        fail_with_reason "backup:resolve_targets" "无法解析待备份库列表"
         return "${EC_EXEC}"
     fi
     if [[ ${#BACKUP_TARGETS[@]} -eq 0 || -z "${BACKUP_TARGETS[0]:-}" ]]; then
@@ -1212,8 +1349,7 @@ do_backup() {
             info "[DRY-RUN] --all 备份流程已演练（无具体库名）"
             return 0
         fi
-        error "没有可备份的数据库"
-        FAIL_ITEMS+=("backup:empty")
+        fail_with_reason "backup:empty" "没有可备份的数据库"
         return "${EC_EXEC}"
     fi
 
@@ -1223,14 +1359,14 @@ do_backup() {
             if backup_one_mysql "${db}"; then
                 SUCCESS_ITEMS+=("backup:${db}")
             else
-                FAIL_ITEMS+=("backup:${db}")
+                fail_with_reason "backup:${db}" "mysqldump/gzip/打包失败（详见上方错误；常见于临时盘空间不足）"
                 rc=1
             fi
         else
             if backup_one_pgsql "${db}"; then
                 SUCCESS_ITEMS+=("backup:${db}")
             else
-                FAIL_ITEMS+=("backup:${db}")
+                fail_with_reason "backup:${db}" "pg_dump/gzip/打包失败（详见上方错误；常见于临时盘空间不足）"
                 rc=1
             fi
         fi
@@ -1873,12 +2009,14 @@ import_pgsql_sql() {
 }
 
 # 解包 tar.gz，设置全局 RESTORE_SQL / RESTORE_META
+# 兼容：旧包 data.sql；新包 data.sql.gz（导入时 sql_stream 流式解压）
 unpack_archive() {
     local archive="$1"
     local work
+    ensure_tmp_root_for_action
     work="$(mktemp -d "${TMP_ROOT}/restore.XXXXXX")"
     if [[ "${DRY_RUN}" == true ]]; then
-        info "[DRY-RUN] 将解包 ${archive} → 临时目录"
+        info "[DRY-RUN] 将解包 ${archive} → 临时目录（支持 data.sql / data.sql.gz）"
         RESTORE_SQL=""
         RESTORE_META=""
         RESTORE_WORK="${work}"
@@ -1889,11 +2027,16 @@ unpack_archive() {
         rm -rf "${work}"
         return 1
     }
-    if [[ -f "${work}/data.sql" ]]; then
+    if [[ -f "${work}/data.sql.gz" ]]; then
+        RESTORE_SQL="${work}/data.sql.gz"
+    elif [[ -f "${work}/data.sql" ]]; then
         RESTORE_SQL="${work}/data.sql"
     else
-        # 取第一个 .sql
-        RESTORE_SQL="$(find "${work}" -type f -name '*.sql' | head -n 1 || true)"
+        # 优先压缩 SQL，再退回明文
+        RESTORE_SQL="$(find "${work}" -type f \( -name '*.sql.gz' -o -name '*.sql.bz2' -o -name '*.sql.xz' -o -name '*.sql.zst' \) | head -n 1 || true)"
+        if [[ -z "${RESTORE_SQL}" ]]; then
+            RESTORE_SQL="$(find "${work}" -type f -name '*.sql' | head -n 1 || true)"
+        fi
     fi
     if [[ -f "${work}/metadata.env" ]]; then
         RESTORE_META="${work}/metadata.env"
@@ -1902,9 +2045,10 @@ unpack_archive() {
     fi
     RESTORE_WORK="${work}"
     if [[ -z "${RESTORE_SQL}" ]]; then
-        error "压缩包内未找到 SQL 数据文件: ${archive}"
+        error "压缩包内未找到 SQL 数据文件（期望 data.sql 或 data.sql.gz）: ${archive}"
         return 1
     fi
+    info "归档内 SQL: $(basename "${RESTORE_SQL}")"
     return 0
 }
 
@@ -1919,19 +2063,25 @@ restore_one_file() {
     case "${path}" in
         *.tar.gz|*.tgz)
             if [[ "${DRY_RUN}" == true ]]; then
-                info "[DRY-RUN] 处理归档: ${path}"
-                db="$(guess_db_from_filename "${path}" || true)"
-                if [[ -z "${db}" && -n "${ONLY_DB}" ]]; then
+                info "[DRY-RUN] 处理归档: ${path}（支持包内 data.sql / data.sql.gz）"
+                # 单文件 + --db/--only：强制目标库（与 resolve_target_db 一致）
+                if [[ -n "${ONLY_DB}" && -n "${RESTORE_FILE}" ]]; then
                     db="${ONLY_DB}"
+                else
+                    db="$(guess_db_from_filename "${path}" || true)"
+                    if [[ -z "${db}" && -n "${ONLY_DB}" ]]; then
+                        db="${ONLY_DB}"
+                    fi
+                    # 目录恢复时 --db/--only 作过滤
+                    if [[ -n "${ONLY_DB}" && -n "${RESTORE_DIR}" && -n "${db}" && "${db}" != "${ONLY_DB}" ]]; then
+                        info "跳过（--only/--db=${ONLY_DB}）: ${path} → ${db}"
+                        return 0
+                    fi
                 fi
                 if [[ -z "${db}" ]]; then
                     error "无法从文件名确定库名，实际运行需包内元数据或 --db: ${path}"
                     FAIL_ITEMS+=("restore:${path}")
                     return 1
-                fi
-                if [[ -n "${ONLY_DB}" && "${db}" != "${ONLY_DB}" ]]; then
-                    info "跳过（--only=${ONLY_DB}）: ${path} → ${db}"
-                    return 0
                 fi
                 info "[DRY-RUN] 目标库=${db}"
                 if ! db_exists "${db}"; then
@@ -2116,7 +2266,7 @@ menu_prompt_output_dir() {
 }
 
 menu_run_action() {
-    TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/db_backup_restore.XXXXXX")"
+    ensure_tmp_root_for_action
     validate_args
     check_dependencies
     test_connection
@@ -2159,6 +2309,7 @@ menu_backup() {
         *) warn "无效选项"; return 0 ;;
     esac
     menu_prompt_output_dir || return 0
+    info "备份将自动 gzip 压缩并打包为 .tar.gz（内含 data.sql.gz）"
     read -r -p "是否 dry-run？[y/N]: " mode
     [[ "${mode}" =~ ^[Yy]$ ]] && DRY_RUN=true || DRY_RUN=false
     menu_run_action || true
@@ -2175,11 +2326,11 @@ menu_restore() {
     read -r -p "请选择: " mode || return 0
     case "${mode}" in
         1)
-            path="$(prompt_line "备份文件路径 (.sql/.tar.gz)")" || return 0
+            path="$(prompt_line "备份文件路径 (.sql / .sql.gz / .tar.gz)")" || return 0
             RESTORE_FILE="${path}"
             ;;
         2)
-            path="$(prompt_line "备份目录路径")" || return 0
+            path="$(prompt_line "备份目录路径（收集 .sql/.sql.gz/.tar.gz）")" || return 0
             RESTORE_DIR="${path}"
             only="$(prompt_line "仅恢复指定库（可空=全部）")" || true
             if [[ -n "${only}" ]]; then
@@ -2296,7 +2447,7 @@ start_menu() {
 # main
 # ============================================================================
 run_once() {
-    TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/db_backup_restore.XXXXXX")"
+    ensure_tmp_root_for_action
     check_dependencies
     test_connection
     local rc=0
