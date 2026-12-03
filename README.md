@@ -111,7 +111,7 @@ Tiny Tiny RSS + `mercury` 正文解析 + `opencc` 简繁转换 + `rsshub` 生成
 | `postgres`          | `5432`                   | `PG_MAJOR`                                 |
 | `pgadmin`           | `65050`                  | —                                          |
 | `timescaledb`       | `5433`                   | `env/timescaledb.env`                      |
-| `pgvector`          | `5434`                   | `PGVECTOR_PG_MAJOR`                        |
+| `pgvector`          | `5434`                   | 跟随 `PG_MAJOR`（`env/postgres.env`）      |
 | `mongo`             | `60017`                  | `MONGO_BUILD_VERSION`                      |
 | `mongo express`     | `8081`                   | —                                          |
 | `clickhouse`        | HTTP `8123` / TCP `9000` | `CLICKHOUSE_BUILD_VERSION`                 |
@@ -287,7 +287,7 @@ cp .env.example .env    # 然后编辑 .env
 | `ELK_BUILD_VERSION`              | `env/elk.env`                   | ELK 大系列（路径 `build/elk/<系列>/`） |
 | `MONGO_BUILD_VERSION`            | `env/mongodb.env`               | Mongo 系列                             |
 | `CLICKHOUSE_BUILD_VERSION`       | `env/clickhouse.env`            | ClickHouse 系列                        |
-| `PG_MAJOR` / `PGVECTOR_PG_MAJOR` | `postgres.env` / `pgvector.env` | PG 主版本                              |
+| `PG_MAJOR` / `PG_VARIANT`        | `postgres.env`                  | PG 主版本与基础镜像变体（pgvector 跟随） |
 
 解析与下载逻辑集中在 `include/shell/version_resolve.sh`、`download_dependencies.sh`。
 

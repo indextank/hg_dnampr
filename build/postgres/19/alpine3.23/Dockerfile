@@ -237,7 +237,8 @@ VOLUME /var/lib/postgresql/data
 
 COPY ./build/postgres/19/alpine3.23/docker-entrypoint.sh /usr/local/bin/
 COPY ./build/postgres/19/alpine3.23/docker-ensure-initdb.sh /usr/local/bin/
-RUN chmod +x /usr/local/bin/docker-* \
+COPY ./build/postgres/pg-ensure-hba.sh /usr/local/bin/
+RUN chmod +x /usr/local/bin/docker-* /usr/local/bin/pg-ensure-hba.sh \
     && ln -sT /usr/local/bin/docker-ensure-initdb.sh /usr/local/bin/docker-enforce-initdb.sh
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 

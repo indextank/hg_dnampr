@@ -378,6 +378,14 @@ _main() {
 			EOM
 		fi
 
+		# hg_dnmpr: 已有数据目录（含 pg_upgrade）可能只有 loopback 规则，幂等补齐
+		# shellcheck disable=SC1091
+		if [ -f /usr/local/bin/pg-ensure-hba.sh ]; then
+			# shellcheck source=/dev/null
+			. /usr/local/bin/pg-ensure-hba.sh
+			pg_ensure_hba_conf
+		fi
+
 		unset "${!POSTGRES_@}"
 	fi
 

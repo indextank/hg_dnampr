@@ -35,15 +35,23 @@ RUN set -eux; \
 	# see https://github.com/docker-library/postgres/issues/274
 	install --verbose --directory --owner postgres --group postgres --mode 1777 /var/lib/postgresql
 
+# 系统时区：initdb 会写入 postgresql.conf 的 timezone/log_timezone；
+# 不设则默认为 Etc/UTC（pg_upgrade 也不复制旧 conf）。与 env/base.env 的 TZ 对齐。
+ARG TZ=Asia/Shanghai
+ENV TZ=${TZ}
+
 RUN set -ex; \
 	apt-get update; \
 	apt-get install -y --no-install-recommends \
 		gnupg \
+		tzdata \
 # https://www.postgresql.org/docs/16/app-psql.html#APP-PSQL-META-COMMAND-PSET-PAGER
 # https://github.com/postgres/postgres/blob/REL_16_1/src/include/fe_utils/print.h#L25
 # (if "less" is available, it gets used as the default pager for psql, and it only adds ~1.5MiB to our image size)
 		less \
 	; \
+	ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime; \
+	echo "${TZ}" > /etc/timezone; \
 	rm -rf /var/lib/apt/lists/*
 
 # grab gosu for easy step-down from root
@@ -239,7 +247,8 @@ VOLUME /var/lib/postgresql/data
 
 COPY ./build/postgres/18/bookworm/docker-entrypoint.sh /usr/local/bin/
 COPY ./build/postgres/18/bookworm/docker-ensure-initdb.sh /usr/local/bin/
-RUN chmod +x /usr/local/bin/docker-* \
+COPY ./build/postgres/pg-ensure-hba.sh /usr/local/bin/
+RUN chmod +x /usr/local/bin/docker-* /usr/local/bin/pg-ensure-hba.sh \
     && ln -sT /usr/local/bin/docker-ensure-initdb.sh /usr/local/bin/docker-enforce-initdb.sh
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 

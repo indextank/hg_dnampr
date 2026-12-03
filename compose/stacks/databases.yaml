@@ -357,7 +357,17 @@ services:
             # PG_PASSWORD: ${PG_PASSWORD}
             POSTGRES_USER: ${PG_USER}
             POSTGRES_PASSWORD: ${PG_PASSWORD}
+            # 与官方镜像首次 init 行为对齐；entrypoint 幂等 ensure 也会读此值
+            POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+            TZ: ${TZ:-Asia/Shanghai}
             ALPINE_REPOSITORIES: ${ALPINE_REPOSITORIES}
+        # -c 覆盖 postgresql.conf / pg_upgrade 后残留的 Etc/UTC，无需改数据目录即可生效
+        command:
+            - postgres
+            - -c
+            - timezone=${TZ:-Asia/Shanghai}
+            - -c
+            - log_timezone=${TZ:-Asia/Shanghai}
         volumes:
             - ${POSTGRES_DATA_PATH:-${DATA_PATH_HOST}/${POSTGRES_DATA_SUBDIR}}:/var/lib/postgresql/data # 留空 POSTGRES_DATA_PATH → 自动拼装 ${DATA_PATH_HOST}/${POSTGRES_DATA_SUBDIR}
         deploy:
@@ -428,8 +438,16 @@ services:
             POSTGRES_PASSWORD: ${TIMESCALE_PASSWORD}
             # TimescaleDB 必须在 shared_preload_libraries 中预加载
             POSTGRES_HOST_AUTH_METHOD: scram-sha-256
-        # 官方镜像通过 POSTGRES_INITDB_ARGS/命令行注入 shared_preload_libraries
-        command: ['postgres', '-c', 'shared_preload_libraries=timescaledb']
+            TZ: ${TZ:-Asia/Shanghai}
+        # 官方镜像通过命令行注入 shared_preload_libraries；时区同样用 -c 覆盖升级残留 UTC
+        command:
+            - postgres
+            - -c
+            - shared_preload_libraries=timescaledb
+            - -c
+            - timezone=${TZ:-Asia/Shanghai}
+            - -c
+            - log_timezone=${TZ:-Asia/Shanghai}
         volumes:
             - ${TIMESCALE_DATA_PATH:-${DATA_PATH_HOST}/${TIMESCALE_DATA_SUBDIR}}:/var/lib/postgresql/data # 留空 TIMESCALE_DATA_PATH → 自动拼装 ${DATA_PATH_HOST}/${TIMESCALE_DATA_SUBDIR}
         healthcheck:
@@ -482,14 +500,16 @@ services:
     #################   pgvector  ########################
     # pgvector：PostgreSQL 向量扩展，自建镜像（FROM hg_dnmpr_postgres:latest + apt pgvector）
     # 构建依赖：必须先构建 postgres 镜像（build.sh postgres）
+    # PG_MAJOR 跟随 env/postgres.env（不再使用 PGVECTOR_PG_MAJOR / PGVECTOR_VARIANT）
     pgvector-server:
         <<: *default-common
         container_name: pgvector
         image: hg_dnmpr_pgvector:latest
         build:
             context: ../..
-            dockerfile: build/pgvector/${PGVECTOR_PG_MAJOR:-18}/${PGVECTOR_VARIANT:-bookworm}/Dockerfile
+            dockerfile: build/pgvector/Dockerfile
             args:
+                PG_MAJOR: ${PG_MAJOR:-19}
                 CHANGE_SOURCE: ${CHANGE_SOURCE}
                 HTTP_PROXY: ${HTTP_PROXY:-}
                 HTTPS_PROXY: ${HTTPS_PROXY:-}
@@ -500,6 +520,14 @@ services:
         environment:
             POSTGRES_USER: ${PGVECTOR_USER}
             POSTGRES_PASSWORD: ${PGVECTOR_PASSWORD}
+            POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+            TZ: ${TZ:-Asia/Shanghai}
+        command:
+            - postgres
+            - -c
+            - timezone=${TZ:-Asia/Shanghai}
+            - -c
+            - log_timezone=${TZ:-Asia/Shanghai}
         volumes:
             - ${PGVECTOR_DATA_PATH:-${DATA_PATH_HOST}/${PGVECTOR_DATA_SUBDIR}}:/var/lib/postgresql/data # 留空 PGVECTOR_DATA_PATH → 自动拼装 ${DATA_PATH_HOST}/${PGVECTOR_DATA_SUBDIR}
         healthcheck:
