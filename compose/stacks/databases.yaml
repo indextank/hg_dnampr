@@ -361,13 +361,26 @@ services:
             POSTGRES_HOST_AUTH_METHOD: scram-sha-256
             TZ: ${TZ:-Asia/Shanghai}
             ALPINE_REPOSITORIES: ${ALPINE_REPOSITORIES}
-        # -c 覆盖 postgresql.conf / pg_upgrade 后残留的 Etc/UTC，无需改数据目录即可生效
+        # -c 覆盖 postgresql.conf / pg_upgrade 后残留的 Etc/UTC；
+        # shared_preload_libraries 必须启动期注入（pg_stat_statements / auto_explain）
         command:
             - postgres
             - -c
             - timezone=${TZ:-Asia/Shanghai}
             - -c
             - log_timezone=${TZ:-Asia/Shanghai}
+            - -c
+            - shared_preload_libraries=${PG_SHARED_PRELOAD:-pg_stat_statements,auto_explain,pg_prewarm}
+            - -c
+            - auto_explain.log_min_duration=${PG_AUTO_EXPLAIN_LOG_MIN_DURATION:-1000}
+            - -c
+            - auto_explain.log_analyze=${PG_AUTO_EXPLAIN_LOG_ANALYZE:-on}
+            - -c
+            - auto_explain.log_buffers=${PG_AUTO_EXPLAIN_LOG_BUFFERS:-on}
+            - -c
+            - auto_explain.log_timing=${PG_AUTO_EXPLAIN_LOG_TIMING:-on}
+            - -c
+            - auto_explain.log_nested_statements=${PG_AUTO_EXPLAIN_LOG_NESTED_STATEMENTS:-on}
         volumes:
             - ${POSTGRES_DATA_PATH:-${DATA_PATH_HOST}/${POSTGRES_DATA_SUBDIR}}:/var/lib/postgresql/data # 留空 POSTGRES_DATA_PATH → 自动拼装 ${DATA_PATH_HOST}/${POSTGRES_DATA_SUBDIR}
         deploy:
@@ -528,6 +541,18 @@ services:
             - timezone=${TZ:-Asia/Shanghai}
             - -c
             - log_timezone=${TZ:-Asia/Shanghai}
+            - -c
+            - shared_preload_libraries=${PG_SHARED_PRELOAD:-pg_stat_statements,auto_explain,pg_prewarm}
+            - -c
+            - auto_explain.log_min_duration=${PG_AUTO_EXPLAIN_LOG_MIN_DURATION:-1000}
+            - -c
+            - auto_explain.log_analyze=${PG_AUTO_EXPLAIN_LOG_ANALYZE:-on}
+            - -c
+            - auto_explain.log_buffers=${PG_AUTO_EXPLAIN_LOG_BUFFERS:-on}
+            - -c
+            - auto_explain.log_timing=${PG_AUTO_EXPLAIN_LOG_TIMING:-on}
+            - -c
+            - auto_explain.log_nested_statements=${PG_AUTO_EXPLAIN_LOG_NESTED_STATEMENTS:-on}
         volumes:
             - ${PGVECTOR_DATA_PATH:-${DATA_PATH_HOST}/${PGVECTOR_DATA_SUBDIR}}:/var/lib/postgresql/data # 留空 PGVECTOR_DATA_PATH → 自动拼装 ${DATA_PATH_HOST}/${PGVECTOR_DATA_SUBDIR}
         healthcheck:

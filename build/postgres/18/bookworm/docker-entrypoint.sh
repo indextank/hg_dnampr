@@ -357,6 +357,19 @@ _main() {
 			. /usr/local/bin/pg-ensure-hba.sh
 			pg_ensure_hba_conf
 		fi
+
+		# hg_dnmpr: 已有数据目录补齐常用扩展（新库由 initdb.d/01-extensions.sh 处理）
+		if [ -n "${DATABASE_ALREADY_EXISTS:-}" ] && [ -f /usr/local/bin/pg-ensure-extensions.sh ]; then
+			# shellcheck source=/dev/null
+			. /usr/local/bin/pg-ensure-extensions.sh
+			_ext_marker="$(pg_extensions_marker_path)"
+			if [ ! -f "${_ext_marker}" ]; then
+				docker_temp_server_start "$@"
+				pg_create_common_extensions || echo "hg_dnmpr: warning: extension ensure failed (check shared_preload_libraries)" >&2
+				docker_temp_server_stop
+			fi
+			unset _ext_marker
+		fi
 	fi
 
 	exec "$@"

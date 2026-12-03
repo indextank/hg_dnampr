@@ -260,7 +260,10 @@ VOLUME /var/lib/postgresql/data
 COPY ./build/postgres/19/bookworm/docker-entrypoint.sh /usr/local/bin/
 COPY ./build/postgres/19/bookworm/docker-ensure-initdb.sh /usr/local/bin/
 COPY ./build/postgres/pg-ensure-hba.sh /usr/local/bin/
-RUN chmod +x /usr/local/bin/docker-* /usr/local/bin/pg-ensure-hba.sh \
+COPY ./build/postgres/pg-ensure-extensions.sh /usr/local/bin/
+COPY ./build/postgres/docker-entrypoint-initdb.d/01-extensions.sh /docker-entrypoint-initdb.d/
+RUN chmod +x /usr/local/bin/docker-* /usr/local/bin/pg-ensure-hba.sh /usr/local/bin/pg-ensure-extensions.sh \
+		/docker-entrypoint-initdb.d/01-extensions.sh \
     && ln -sT /usr/local/bin/docker-ensure-initdb.sh /usr/local/bin/docker-enforce-initdb.sh
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
